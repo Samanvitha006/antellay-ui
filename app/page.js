@@ -520,6 +520,17 @@ export default function AegisDashboard() {
                 </div>
               </div>
 
+              {/* METRIC METHODOLOGY DISCLOSURE (Developer Note) */}
+              <div className="text-[11px] font-mono text-slate-400 px-1">
+                <span className="text-slate-300 font-semibold">Evaluation Basis:</span> Dataset ={' '}
+                {apiData.data_source.label} · Split ={' '}
+                {dataSourceMode === 'benchmark'
+                  ? 'Official Telemanom train/test split'
+                  : 'Chronological 60% train / 40% test split'}{' '}
+                · Labels = {overviewSummary.hasLabels ? 'Ground truth present' : 'Unlabelled (N/A)'} · Method =
+                Pointwise classification & contiguous sequence detection/delay.
+              </div>
+
               {/* REAL EVALUATION METRICS ROW */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 <MetricCard label="PRECISION" value={fmtPct(apiData.metrics.precision)} />
@@ -650,7 +661,31 @@ export default function AegisDashboard() {
                           </li>
                         ))}
                       </ul>
-
+                    {apiData.multi_channel?.is_multi_channel &&
+                        apiData.multi_channel?.top_contributors?.length > 0 && (
+                          <div className="mt-2.5 bg-[#081220] border border-[#152338] rounded p-2 text-[10px] font-mono space-y-1">
+                            <div className="text-slate-400 uppercase">Channel Deviation Share (Multi-Channel)</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {apiData.multi_channel.top_contributors.slice(0, 4).map((ch, idx) => (
+                                <span
+                                  key={idx}
+                                  className="px-1.5 py-0.5 rounded bg-[#0A1628] border border-[#1E3A5F] text-cyan-300"
+                                >
+                                  {ch.channel}: {ch.contribution_pct}% (|Z|={ch.mean_abs_z})
+                                </span>
+                              ))}
+                            </div>
+                            {apiData.multi_channel?.correlated_pairs?.length > 0 && (
+                              <div className="text-slate-400 pt-0.5">
+                                Co-occurrence:{' '}
+                                {apiData.multi_channel.correlated_pairs
+                                  .slice(0, 2)
+                                  .map((p) => `${p.channels.join(' ↔ ')} (r=${p.correlation})`)
+                                  .join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       {apiData.multi_channel?.caveat && (
                         <div className="mt-2 text-[10px] font-mono text-slate-400">
                           {apiData.multi_channel.caveat}
