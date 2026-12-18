@@ -14,11 +14,9 @@ import {
   Layers,
   CheckCircle2,
   BatteryCharging,
-  FileSpreadsheet,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
-  LineChart,
   Line,
   XAxis,
   YAxis,
@@ -54,6 +52,11 @@ export default function AegisDashboard() {
   const [errorMsg, setErrorMsg] = useState('');
   const [highlightWindow, setHighlightWindow] = useState(null);
 
+  // Human-in-the-Loop Triage & Pass-Plan Sign-Off State
+  const [triageDecisions, setTriageDecisions] = useState({}); // { [timestep]: 'confirmed' | 'dismissed' }
+  const [fdSignOff, setFdSignOff] = useState(false);
+  const [fdInitials, setFdInitials] = useState('');
+
   const runAnalysis = async (
     overrideMode = dataSourceMode,
     overrideChannel = selectedChannel,
@@ -64,6 +67,9 @@ export default function AegisDashboard() {
     setLoading(true);
     setErrorMsg('');
     setHighlightWindow(null);
+    setTriageDecisions({});
+    setFdSignOff(false);
+    setFdInitials('');
 
     try {
       let response;
@@ -167,6 +173,66 @@ export default function AegisDashboard() {
     };
   }, [apiData]);
 
+  const passPlan = useMemo(() => {
+    if (!apiData) return null;
+
+    const triageLog = apiData.triage_log || [];
+    const confirmedSteps = triageLog.filter(
+      (item) => triageDecisions[item.timestep] === 'confirmed'
+    );
+    const dismissedCount = triageLog.filter(
+      (item) => triageDecisions[item.timestep] === 'dismissed'
+    ).length;
+    const activeCount = triageLog.length - dismissedCount;
+
+    const subsystem = apiData.root_cause?.primary_suspect || 'General Spacecraft Bus';
+    const riskLevel = apiData.predictive_health?.risk_level || 'UNKNOWN';
+    const ttc = apiData.predictive_health?.time_to_critical || 'N/A';
+
+    const shouldEscalate = confirmedSteps.length > 0 || riskLevel === 'HIGH RISK';
+
+    const playbooks = {
+      'Power / Battery Subsystem': [
+        'Confirm ground pass geometry and lock beacon/low-rate omni antenna path.',
+        'Shed non-essential payload load to halt battery SoC discharge slope.',
+        'Request high-rate duplex dump of battery cell voltage and bus current history.',
+        'Verify solar array sun-pointing alignment and bus voltage recovery before clearing Safe Mode.',
+      ],
+      'Thermal Control Subsystem': [
+        'Lock low-rate telemetry beacon and verify radiator/heater relay states.',
+        'Disable high-dissipation payload modes to bound thermal excursion.',
+        'Downlink full thermistor frame history across the anomalous window.',
+        'Confirm steady-state thermal margin recovery before returning to nominal ops.',
+      ],
+      'Attitude & Orbit Control (ADCS)': [
+        'Verify fallback omni antenna link margin (expect fades if tumbling or slewing).',
+        'Transition to minimum-risk Sun-pointing Safe Mode and inhibit thruster burns.',
+        'Pull gyro, reaction wheel RPM, and star-tracker fault counters.',
+        'Require flight dynamics review of attitude determination before resuming science mode.',
+      ],
+    };
+
+    const defaultSteps = [
+      'Confirm pass geometry, Doppler sweep, and low-rate beacon lock.',
+      'Hold spacecraft in restricted command set (no irreversible commands).',
+      'Downlink full-resolution telemetry frame covering flagged timesteps.',
+      'Review correlated channel |Z| deviations offline before returning to nominal monitoring.',
+    ];
+
+    const steps = playbooks[subsystem] || defaultSteps;
+
+    return {
+      subsystem,
+      riskLevel,
+      ttc,
+      confirmedCount: confirmedSteps.length,
+      dismissedCount,
+      activeCount,
+      shouldEscalate,
+      steps,
+    };
+  }, [apiData, triageDecisions]);
+
   const handleHighlightWindow = (timestep) => {
     const step = Number(timestep);
     setHighlightWindow({
@@ -206,8 +272,11 @@ export default function AegisDashboard() {
       ['Battery / SoC', apiData.predictive_health?.battery_level || 'N/A'],
       ['Est. Time to Critical', apiData.predictive_health?.time_to_critical || 'N/A'],
       ['Predictive Risk', apiData.predictive_health?.risk_level || 'N/A'],
+      ['Confirmed Alerts', String(passPlan?.confirmedCount ?? 0)],
+      ['Dismissed Alerts', String(passPlan?.dismissedCount ?? 0)],
+      ['FD Sign-Off', fdSignOff && fdInitials.trim() ? fdInitials.trim().toUpperCase() : 'LOCKED'],
       [],
-      ['Timestep', 'Observed Value', 'Baseline Value', 'Anomaly Score', 'Severity', 'Pattern'],
+      ['Timestep', 'Observed Value', 'Baseline Value', 'Anomaly Score', 'Severity', 'Pattern', 'Operator Triage'],
       ...(apiData.triage_log || []).map((item) => [
         item.timestep,
         item.value,
@@ -215,6 +284,7 @@ export default function AegisDashboard() {
         item.Anomaly_Score,
         item.Severity,
         item.Anomaly_Pattern,
+        triageDecisions[item.timestep] || 'pending',
       ]),
     ];
 
@@ -309,7 +379,7 @@ export default function AegisDashboard() {
 
       {/* MAIN CONTENT */}
       <main className="flex-1 p-4 lg:p-6 space-y-5 overflow-y-auto">
-        {/* GUIDED DEMO FLOW BAR (P2.5) */}
+        {/* GUIDED DEMO FLOW BAR */}
         <div className="bg-[#060D1A] border border-[#152338] rounded-lg px-4 py-2.5 text-[11px] font-mono text-slate-400 flex flex-wrap items-center gap-2">
           <span className="text-cyan-400 font-semibold">DEMO FLOW:</span>
           <span>1. Choose Dataset</span>
@@ -318,11 +388,11 @@ export default function AegisDashboard() {
           <span>→</span>
           <span>3. Run Analysis</span>
           <span>→</span>
-          <span>4. Review Anomalies & Evidence</span>
+          <span>4. Triage Alerts</span>
           <span>→</span>
-          <span>5. Inspect RCA & Health</span>
+          <span>5. Review RCA & Health</span>
           <span>→</span>
-          <span>6. Export CSV</span>
+          <span>6. Sign Off & Export Pass Plan</span>
         </div>
 
         {/* CONTROL HEADER */}
@@ -449,7 +519,7 @@ export default function AegisDashboard() {
 
         {apiData && (
           <>
-            {/* PROVENANCE DISCLOSURE BANNER (P0.1 & P2.1) */}
+            {/* PROVENANCE DISCLOSURE BANNER */}
             <div className="bg-[#060D1A] border border-cyan-500/30 rounded-xl px-4 py-3 flex items-start gap-3">
               <Info className="w-4 h-4 text-cyan-400 mt-0.5 shrink-0" />
               <div className="text-xs space-y-1">
@@ -468,7 +538,7 @@ export default function AegisDashboard() {
               </div>
             </div>
 
-            {/* OVERVIEW SUMMARY CARDS (P2.2) */}
+            {/* OVERVIEW SUMMARY CARDS */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="bg-[#060D1A] border border-[#152338] rounded-xl p-4">
                 <div className="text-[10px] font-mono text-slate-400 uppercase">
@@ -523,7 +593,7 @@ export default function AegisDashboard() {
               </div>
             </div>
 
-            {/* METRIC METHODOLOGY DISCLOSURE (Developer Note) */}
+            {/* METRIC METHODOLOGY DISCLOSURE */}
             <div className="text-[11px] font-mono text-slate-400 px-1">
               <span className="text-slate-300 font-semibold">Evaluation Basis:</span> Dataset ={' '}
               {apiData.data_source?.label} · Split ={' '}
@@ -586,7 +656,7 @@ export default function AegisDashboard() {
               ))}
             </div>
 
-            {/* SIGNAL & ANOMALY CHART (P2.3) */}
+            {/* SIGNAL & ANOMALY CHART */}
             {(activeTab === 'overview' || activeTab === 'detection') && (
               <div className="bg-[#060D1A] border border-[#152338] rounded-xl p-5">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
@@ -672,7 +742,7 @@ export default function AegisDashboard() {
 
             {/* LOWER PANELS: RCA + PREDICTIVE HEALTH + TRIAGE */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-              {/* ROOT CAUSE ANALYSIS (P1.3 & P1.4) */}
+              {/* ROOT CAUSE ANALYSIS */}
               {(activeTab === 'overview' || activeTab === 'rca') && (
                 <div className="bg-[#060D1A] border border-[#152338] rounded-xl p-4 flex flex-col justify-between">
                   <div>
@@ -724,7 +794,7 @@ export default function AegisDashboard() {
                       ))}
                     </div>
 
-                    {/* MULTI-CHANNEL DEVIATION SHARE (P1.3) */}
+                    {/* MULTI-CHANNEL DEVIATION SHARE */}
                     {apiData.multi_channel?.is_multi_channel &&
                       apiData.multi_channel?.top_contributors?.length > 0 && (
                         <div className="mt-2.5 bg-[#081220] border border-[#152338] rounded p-2 text-[10px] font-mono space-y-1">
@@ -762,7 +832,7 @@ export default function AegisDashboard() {
                 </div>
               )}
 
-              {/* PREDICTIVE HEALTH (P1.5) */}
+              {/* PREDICTIVE HEALTH */}
               {(activeTab === 'overview' || activeTab === 'health') && (
                 <div className="bg-[#060D1A] border border-[#152338] rounded-xl p-4 flex flex-col justify-between">
                   <div>
@@ -817,7 +887,7 @@ export default function AegisDashboard() {
                 </div>
               )}
 
-              {/* EVIDENCE-FIRST ANOMALY LOG (P2.3) */}
+              {/* EVIDENCE-FIRST ANOMALY LOG (HUMAN-IN-THE-LOOP PLAYBOOK) */}
               {(activeTab === 'overview' || activeTab === 'triage') && (
                 <div className="bg-[#060D1A] border border-[#152338] rounded-xl p-4 flex flex-col">
                   <div className="flex items-center justify-between mb-3">
@@ -837,7 +907,13 @@ export default function AegisDashboard() {
                       {[...apiData.triage_log].reverse().map((item, idx) => (
                         <div
                           key={idx}
-                          className="bg-[#081220] border border-[#152338] rounded-lg p-3 text-[11px] font-mono space-y-1.5"
+                          className={`bg-[#081220] border rounded-lg p-3 text-[11px] font-mono space-y-1.5 transition ${
+                            triageDecisions[item.timestep] === 'dismissed'
+                              ? 'border-emerald-500/30 opacity-65'
+                              : triageDecisions[item.timestep] === 'confirmed'
+                              ? 'border-rose-500/50'
+                              : 'border-[#152338]'
+                          }`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-white font-bold">
@@ -861,13 +937,59 @@ export default function AegisDashboard() {
                             {item.Supporting_Evidence}
                           </div>
 
-                          <button
-                            onClick={() => handleHighlightWindow(item.timestep)}
-                            className="inline-flex items-center gap-1 text-[10px] text-cyan-400 hover:text-cyan-300 pt-0.5"
-                          >
-                            <Crosshair className="w-3 h-3" />
-                            Highlight window on chart
-                          </button>
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#152338]">
+                            <button
+                              onClick={() => handleHighlightWindow(item.timestep)}
+                              className="inline-flex items-center gap-1 text-[10px] text-cyan-400 hover:text-cyan-300"
+                            >
+                              <Crosshair className="w-3 h-3" />
+                              Highlight window on chart
+                            </button>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                onClick={() =>
+                                  setTriageDecisions((prev) => ({
+                                    ...prev,
+                                    [item.timestep]:
+                                      prev[item.timestep] === 'confirmed'
+                                        ? undefined
+                                        : 'confirmed',
+                                  }))
+                                }
+                                className={`px-2 py-0.5 rounded text-[10px] font-mono border transition ${
+                                  triageDecisions[item.timestep] === 'confirmed'
+                                    ? 'bg-rose-500/30 border-rose-400 text-rose-200'
+                                    : 'bg-[#0A1628] border-[#1E3A5F] text-slate-300 hover:border-rose-400/60'
+                                }`}
+                              >
+                                {triageDecisions[item.timestep] === 'confirmed'
+                                  ? '✓ Confirmed'
+                                  : 'Confirm Fault'}
+                              </button>
+
+                              <button
+                                onClick={() =>
+                                  setTriageDecisions((prev) => ({
+                                    ...prev,
+                                    [item.timestep]:
+                                      prev[item.timestep] === 'dismissed'
+                                        ? undefined
+                                        : 'dismissed',
+                                  }))
+                                }
+                                className={`px-2 py-0.5 rounded text-[10px] font-mono border transition ${
+                                  triageDecisions[item.timestep] === 'dismissed'
+                                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                                    : 'bg-[#0A1628] border-[#1E3A5F] text-slate-400 hover:border-emerald-400/60'
+                                }`}
+                              >
+                                {triageDecisions[item.timestep] === 'dismissed'
+                                  ? 'Dismissed'
+                                  : 'Mark Nominal'}
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -875,6 +997,94 @@ export default function AegisDashboard() {
                 </div>
               )}
             </div>
+
+            {/* DRAFT SAFE-MODE PASS-PLAN GENERATOR (HUMAN-LOCKED) */}
+            {passPlan && (
+              <div className="bg-[#060D1A] border border-[#152338] rounded-xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold tracking-wider text-white uppercase">
+                      DRAFT SAFE-MODE PASS-PLAN GENERATOR
+                    </h3>
+                    <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+                      Target: {passPlan.subsystem} · Confirmed: {passPlan.confirmedCount} · Dismissed:{' '}
+                      {passPlan.dismissedCount} · Risk: {passPlan.riskLevel} (TTC: {passPlan.ttc})
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded text-[10px] font-mono font-bold border ${
+                      fdSignOff
+                        ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
+                        : 'bg-amber-500/10 border-amber-500/40 text-amber-300'
+                    }`}
+                  >
+                    {fdSignOff
+                      ? 'UNLOCKED · SIGNED OFF'
+                      : 'LOCKED DRAFT · REQUIRES FD SIGN-OFF'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {passPlan.steps.map((stepText, idx) => (
+                    <div
+                      key={idx}
+                      className="bg-[#081220] border border-[#152338] rounded-lg p-3 text-xs font-mono text-slate-200 flex items-start gap-2.5"
+                    >
+                      <span className="text-cyan-400 font-bold">{idx + 1}.</span>
+                      <span>{stepText}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-3 border-t border-[#152338]">
+                  <label className="flex items-center gap-2 text-xs font-mono text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={fdSignOff}
+                      onChange={(e) => setFdSignOff(e.target.checked)}
+                      className="accent-cyan-400"
+                    />
+                    <span>
+                      I authorize this draft contingency checklist (Flight Director Sign-Off)
+                    </span>
+                  </label>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="Initials (e.g. SV)"
+                      value={fdInitials}
+                      onChange={(e) => setFdInitials(e.target.value)}
+                      className="w-32 bg-[#030712] border border-[#1E3A5F] rounded px-2.5 py-1.5 text-xs font-mono text-slate-200 focus:outline-none"
+                    />
+                    <button
+                      disabled={!fdSignOff || !fdInitials.trim()}
+                      onClick={() => {
+                        const text = [
+                          `AEGIS DRAFT SAFE-MODE PASS PLAN`,
+                          `Subsystem: ${passPlan.subsystem}`,
+                          `Risk: ${passPlan.riskLevel} | TTC: ${passPlan.ttc}`,
+                          `Confirmed Alerts: ${passPlan.confirmedCount} | Dismissed: ${passPlan.dismissedCount}`,
+                          `Signed Off By: ${fdInitials.trim().toUpperCase()}`,
+                          ``,
+                          ...passPlan.steps.map((s, i) => `${i + 1}. ${s}`),
+                        ].join('\n');
+                        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `aegis_pass_plan_${Date.now()}.txt`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                      }}
+                      className="px-3 py-1.5 rounded bg-cyan-400 text-slate-950 font-mono text-xs font-bold disabled:opacity-40 transition"
+                    >
+                      EXPORT PASS PLAN
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </>
         )}
       </main>
