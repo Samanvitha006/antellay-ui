@@ -14,9 +14,7 @@ import {
   Layers,
   CheckCircle2,
   BatteryCharging,
-  GitCompare,
-  BookmarkCheck,
-  Trash2,
+  Radio,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -42,53 +40,27 @@ const buildApiHeaders = (extraHeaders = {}) => {
   return headers;
 };
 
-function buildEpisodes(triageLog = [], decisions = {}) {
-  if (!Array.isArray(triageLog) || triageLog.length === 0) return [];
+function getEpisodeConfidenceTag(timesteps, signalIntegrity) {
+  const imputedSet = new Set(signalIntegrity?.imputed_timesteps || []);
+  const flatlineSet = new Set(signalIntegrity?.flatline_timesteps || []);
 
-  const sorted = [...triageLog].sort((a, b) => Number(a.timestep) - Number(b.timestep));
-  const episodes = [];
-
-  for (const row of sorted) {
-    const step = Number(row.timestep);
-    const score = Number(row.Anomaly_Score ?? 0);
-    const prev = episodes[episodes.length - 1];
-
-    if (prev && step - prev.endStep <= 2) {
-      prev.endStep = step;
-      prev.timesteps.push(step);
-      prev.count += 1;
-      if (score > prev.peakScore) {
-        prev.peakScore = score;
-        prev.peakTimestep = step;
-      }
-      if (row.Severity === 'High') prev.severity = 'High';
-      if (row.Anomaly_Pattern && !prev.patterns.includes(row.Anomaly_Pattern)) {
-        prev.patterns.push(row.Anomaly_Pattern);
-      }
-    } else {
-      episodes.push({
-        id: `ep-${step}`,
-        startStep: step,
-        endStep: step,
-        timesteps: [step],
-        count: 1,
-        peakScore: score,
-        peakTimestep: step,
-        severity: row.Severity || 'Medium',
-        patterns: row.Anomaly_Pattern ? [row.Anomaly_Pattern] : [],
-        evidence: row.Pattern_Evidence || '',
-        signals: row.Supporting_Evidence || '',
-      });
-    }
+  const nearImputed = timesteps.some((t) =>
+    [t - 2, t - 1, t, t + 1, t + 2].some((k) => imputedSet.has(k))
+  );
+  if (nearImputed) {
+    return { label: 'NEAR DROPOUT / IMPUTED', tone: 'amber' };
   }
 
-  return episodes.map((ep) => {
-    const states = ep.timesteps.map((t) => decisions[t]).filter(Boolean);
-    let status = 'pending';
-    if (states.length > 0 && states.every((s) => s === 'dismissed')) status = 'dismissed';
-    else if (states.some((s) => s === 'confirmed')) status = 'confirmed';
-    return { ...ep, status };
-  });
+  const nearFlatline = timesteps.some((t) => flatlineSet.has(t));
+  if (nearFlatline) {
+    return { label: 'FLATLINE / STALE', tone: 'amber' };
+  }
+
+  if ((signalIntegrity?.noise_floor_ratio || 1) >= 2.0) {
+    return { label: 'HIGH NOISE', tone: 'amber' };
+  }
+
+  return { label: 'CLEAN SIGNAL', tone: 'emerald' };
 }
 
 export default function AegisDashboard() {
@@ -97,15 +69,15 @@ export default function AegisDashboard() {
   const [selectedChannel, setSelectedChannel] = useState('P-1');
   const [detectorType, setDetectorType] = useState('Isolation Forest (Unsupervised ML)');
   const [thresholdPct, setThresholdPct] = useState(1.0);
+  const [condition, setCondition] = useState('nominal'); // 'nominal' | 'blackout_15' | 'rf_noise' | 'frozen_sensor'
   const [uploadedFile, setUploadedFile] = useState(null);
 
   const [apiData, setApiData] = useState(null);
-  const [pinnedSnapshot, setPinnedSnapshot] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [highlightWindow, setHighlightWindow] = useState(null);
 
-  // Human-in-the-Loop Triage State
+  // Operator triage decisions on individual flagged entries
   const [triageDecisions, setTriageDecisions] = useState({}); // { [timestep]: 'confirmed' | 'dismissed' }
 
   const runAnalysis = async (
@@ -113,6 +85,7 @@ export default function AegisDashboard() {
     overrideChannel = selectedChannel,
     overrideDetector = detectorType,
     overrideThreshold = thresholdPct,
+    overrideCondition = condition,
     overrideFile = uploadedFile
   ) => {
     setLoading(true);
@@ -122,20 +95,22 @@ export default function AegisDashboard() {
 
     try {
       let response;
+      const baseParams = {
+        detector_type: overrideDetector,
+        threshold_pct: String(overrideThreshold),
+        condition: overrideCondition,
+      };
+
       if (overrideMode === 'benchmark') {
         const params = new URLSearchParams({
           channel: overrideChannel,
-          detector_type: overrideDetector,
-          threshold_pct: String(overrideThreshold),
+          ...baseParams,
         });
         response = await fetch(`${API_BASE_URL}/run-inference?${params.toString()}`, {
           headers: buildApiHeaders(),
         });
       } else if (overrideMode === 'simulated') {
-        const params = new URLSearchParams({
-          detector_type: overrideDetector,
-          threshold_pct: String(overrideThreshold),
-        });
+        const params = new URLSearchParams(baseParams);
         response = await fetch(`${API_BASE_URL}/simulated-health-demo?${params.toString()}`, {
           headers: buildApiHeaders(),
         });
@@ -145,10 +120,7 @@ export default function AegisDashboard() {
           setLoading(false);
           return;
         }
-        const params = new URLSearchParams({
-          detector_type: overrideDetector,
-          threshold_pct: String(overrideThreshold),
-        });
+        const params = new URLSearchParams(baseParams);
         const formData = new FormData();
         formData.append('file', overrideFile);
 
@@ -172,16 +144,16 @@ export default function AegisDashboard() {
   };
 
   useEffect(() => {
-    runAnalysis('benchmark', 'P-1', 'Isolation Forest (Unsupervised ML)', 1.0, null);
+    runAnalysis('benchmark', 'P-1', 'Isolation Forest (Unsupervised ML)', 1.0, 'nominal', null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleModeSwitch = (mode) => {
     setDataSourceMode(mode);
     if (mode === 'benchmark') {
-      runAnalysis('benchmark', selectedChannel, detectorType, thresholdPct, null);
+      runAnalysis('benchmark', selectedChannel, detectorType, thresholdPct, condition, null);
     } else if (mode === 'simulated') {
-      runAnalysis('simulated', selectedChannel, detectorType, thresholdPct, null);
+      runAnalysis('simulated', selectedChannel, detectorType, thresholdPct, condition, null);
     }
   };
 
@@ -191,6 +163,27 @@ export default function AegisDashboard() {
       ...row,
       anomalyMarker: row.Predicted_Anomaly === 1 ? row.value : null,
     }));
+  }, [apiData]);
+
+  const imputedRanges = useMemo(() => {
+    const steps = [...(apiData?.signal_integrity?.imputed_timesteps || [])].sort(
+      (a, b) => a - b
+    );
+    if (steps.length === 0) return [];
+    const ranges = [];
+    let start = steps[0];
+    let end = steps[0];
+    for (let i = 1; i < steps.length; i += 1) {
+      if (steps[i] === end + 1) {
+        end = steps[i];
+      } else {
+        ranges.push({ x1: start, x2: end });
+        start = steps[i];
+        end = steps[i];
+      }
+    }
+    ranges.push({ x1: start, x2: end });
+    return ranges;
   }, [apiData]);
 
   const overviewSummary = useMemo(() => {
@@ -213,8 +206,7 @@ export default function AegisDashboard() {
     const healthScore = Math.max(0, 100 - penalty);
     const hasLabels =
       apiData.metrics?.precision !== null && apiData.metrics?.precision !== undefined;
-    const firstAnomalyStep =
-      flagged.length > 0 ? Number(flagged[0].timestep) : null;
+    const firstAnomalyStep = flagged.length > 0 ? Number(flagged[0].timestep) : null;
 
     return {
       flaggedCount: flagged.length,
@@ -225,11 +217,6 @@ export default function AegisDashboard() {
       firstAnomalyStep,
     };
   }, [apiData]);
-
-  const episodes = useMemo(
-    () => buildEpisodes(apiData?.triage_log || [], triageDecisions),
-    [apiData, triageDecisions]
-  );
 
   const triageCounts = useMemo(() => {
     const log = apiData?.triage_log || [];
@@ -242,68 +229,6 @@ export default function AegisDashboard() {
     return { confirmed, dismissed };
   }, [apiData, triageDecisions]);
 
-  const comparisonDiff = useMemo(() => {
-    if (!apiData || !pinnedSnapshot) return null;
-
-    const curFlagged = (apiData.predictions || []).filter((p) => p.Predicted_Anomaly === 1).length;
-    const refFlagged = (pinnedSnapshot.data.predictions || []).filter(
-      (p) => p.Predicted_Anomaly === 1
-    ).length;
-
-    const curF1 = apiData.metrics?.f1;
-    const refF1 = pinnedSnapshot.data.metrics?.f1;
-    const f1Delta =
-      typeof curF1 === 'number' && typeof refF1 === 'number'
-        ? (curF1 - refF1).toFixed(1)
-        : null;
-
-    const curSteps = new Set(
-      (apiData.predictions || [])
-        .filter((p) => p.Predicted_Anomaly === 1)
-        .map((p) => Number(p.timestep))
-    );
-    const refSteps = new Set(
-      (pinnedSnapshot.data.predictions || [])
-        .filter((p) => p.Predicted_Anomaly === 1)
-        .map((p) => Number(p.timestep))
-    );
-
-    let overlap = 0;
-    for (const s of curSteps) {
-      if (refSteps.has(s)) overlap += 1;
-    }
-    const union = new Set([...curSteps, ...refSteps]).size;
-    const jaccardPct = union > 0 ? ((overlap / union) * 100).toFixed(0) : '0';
-
-    return {
-      refLabel: `${pinnedSnapshot.detector} @ ${pinnedSnapshot.threshold}%`,
-      curLabel: `${detectorType} @ ${thresholdPct}%`,
-      flaggedDelta: curFlagged - refFlagged,
-      f1Delta,
-      jaccardPct,
-    };
-  }, [apiData, pinnedSnapshot, detectorType, thresholdPct]);
-
-  const handlePinSnapshot = () => {
-    if (!apiData) return;
-    setPinnedSnapshot({
-      sourceLabel: apiData.data_source?.label || 'Run',
-      detector: detectorType,
-      threshold: thresholdPct,
-      data: apiData,
-    });
-  };
-
-  const handleSetEpisodeDecision = (timesteps, decision) => {
-    setTriageDecisions((prev) => {
-      const next = { ...prev };
-      for (const t of timesteps) {
-        next[t] = prev[t] === decision ? undefined : decision;
-      }
-      return next;
-    });
-  };
-
   const handleHighlightWindow = (timestep, radius = 4) => {
     const step = Number(timestep);
     setHighlightWindow({
@@ -315,33 +240,20 @@ export default function AegisDashboard() {
 
   const handleExportCsv = () => {
     if (!apiData) return;
-
+    const si = apiData.signal_integrity || {};
     const lines = [
       ['ANTELLAY AEGIS PROTOTYPE TELEMETRY REPORT'],
       ['Source Label', apiData.data_source?.label || ''],
-      ['Source Type', apiData.data_source?.type || ''],
+      ['Condition', si.condition_applied || condition],
+      ['Signal Integrity Status', si.overall_status || 'N/A'],
+      ['Missing / Imputed (%)', String(si.missing_pct ?? 0)],
+      ['Flatline Points', String(si.flatline_count ?? 0)],
+      ['Noise Floor Ratio', String(si.noise_floor_ratio ?? 1)],
       ['Detector Model', detectorType],
       ['Tail Threshold (%)', String(thresholdPct)],
       ['Flagged Anomalies (Window)', String(overviewSummary.flaggedCount)],
-      ['Episodes Detected', String(episodes.length)],
-      ['Max Severity', overviewSummary.maxSeverity],
-      ['Indicative Prototype Health Score', `${overviewSummary.healthScore} / 100`],
-      ['Precision', apiData.metrics?.precision != null ? `${apiData.metrics.precision}%` : 'N/A'],
-      ['Recall', apiData.metrics?.recall != null ? `${apiData.metrics.recall}%` : 'N/A'],
-      ['F1 Score', apiData.metrics?.f1 != null ? `${apiData.metrics.f1}%` : 'N/A'],
       ['Confirmed Alerts', String(triageCounts.confirmed)],
       ['Dismissed Alerts', String(triageCounts.dismissed)],
-      [],
-      ['Episode Start', 'Episode End', 'Points', 'Peak Score', 'Severity', 'Patterns', 'Status'],
-      ...episodes.map((ep) => [
-        ep.startStep,
-        ep.endStep,
-        ep.count,
-        ep.peakScore,
-        ep.severity,
-        ep.patterns.join(' | '),
-        ep.status,
-      ]),
       [],
       ['Timestep', 'Observed Value', 'Baseline Value', 'Anomaly Score', 'Severity', 'Pattern', 'Operator Triage'],
       ...(apiData.triage_log || []).map((item) => [
@@ -359,15 +271,12 @@ export default function AegisDashboard() {
       'data:text/csv;charset=utf-8,' +
       lines
         .map((row) =>
-          row
-            .map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`)
-            .join(',')
+          row.map((cell) => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(',')
         )
         .join('\n');
 
-    const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
+    link.setAttribute('href', encodeURI(csvContent));
     link.setAttribute('download', `aegis_telemetry_report_${Date.now()}.csv`);
     document.body.appendChild(link);
     link.click();
@@ -397,9 +306,9 @@ export default function AegisDashboard() {
               { id: 'health', label: 'Predictive Health', icon: BatteryCharging },
               {
                 id: 'triage',
-                label: 'Episodes & Triage',
+                label: 'Triage & Alerts',
                 icon: AlertTriangle,
-                badge: episodes.length,
+                badge: overviewSummary.flaggedCount,
               },
             ].map((item) => {
               const Icon = item.icon;
@@ -431,14 +340,6 @@ export default function AegisDashboard() {
 
         <div className="mt-6 pt-4 border-t border-[#152338] space-y-2">
           <button
-            onClick={handlePinSnapshot}
-            disabled={!apiData}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#081220] hover:bg-[#0E223D] border border-[#1E3A5F] text-xs font-mono text-amber-300 disabled:opacity-40 transition"
-          >
-            <BookmarkCheck className="w-3.5 h-3.5" />
-            PIN BASELINE RUN
-          </button>
-          <button
             onClick={handleExportCsv}
             disabled={!apiData}
             className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[#0A1628] hover:bg-[#10223D] border border-[#1E3A5F] text-xs font-mono text-cyan-300 disabled:opacity-40 transition"
@@ -461,7 +362,7 @@ export default function AegisDashboard() {
               TELEMETRY ANOMALY INTELLIGENCE
             </h1>
             <p className="text-xs text-slate-400 mt-1 max-w-xl">
-              Episode-grouped anomaly triage, pinned detector/threshold A/B comparison, and leak-free evaluation.
+              Causal anomaly detection with signal-integrity auditing and degraded-condition stress testing.
             </p>
           </div>
 
@@ -528,6 +429,17 @@ export default function AegisDashboard() {
                 <option value="Rolling Robust Baseline">Rolling Robust Baseline</option>
               </select>
 
+              <select
+                value={condition}
+                onChange={(e) => setCondition(e.target.value)}
+                className="bg-[#030712] border border-[#1E3A5F] rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200"
+              >
+                <option value="nominal">Condition: Nominal</option>
+                <option value="blackout_15">Stress: 15% Pass Blackout</option>
+                <option value="rf_noise">Stress: RF Noise Burst</option>
+                <option value="frozen_sensor">Stress: Frozen Sensor</option>
+              </select>
+
               <div className="flex items-center gap-1.5 bg-[#030712] border border-[#1E3A5F] rounded-lg px-2.5 py-1.5 text-xs font-mono">
                 <span className="text-slate-400">Tail %:</span>
                 <input
@@ -560,44 +472,6 @@ export default function AegisDashboard() {
           </div>
         )}
 
-        {/* PINNED RUN A/B DELTA BAR */}
-        {comparisonDiff && (
-          <div className="bg-[#081220] border border-amber-500/30 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
-            <div className="flex items-center gap-2 text-amber-300">
-              <GitCompare className="w-4 h-4 shrink-0" />
-              <span>
-                <strong>A/B Diff:</strong> {comparisonDiff.curLabel} vs. pinned{' '}
-                {comparisonDiff.refLabel}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-200">
-              <span>
-                Flagged Δ:{' '}
-                <strong className={comparisonDiff.flaggedDelta <= 0 ? 'text-emerald-300' : 'text-rose-300'}>
-                  {comparisonDiff.flaggedDelta > 0 ? `+${comparisonDiff.flaggedDelta}` : comparisonDiff.flaggedDelta}
-                </strong>
-              </span>
-              {comparisonDiff.f1Delta !== null && (
-                <span>
-                  F1 Δ:{' '}
-                  <strong className={Number(comparisonDiff.f1Delta) >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
-                    {Number(comparisonDiff.f1Delta) > 0 ? `+${comparisonDiff.f1Delta}%` : `${comparisonDiff.f1Delta}%`}
-                  </strong>
-                </span>
-              )}
-              <span>
-                Step Overlap: <strong className="text-cyan-300">{comparisonDiff.jaccardPct}%</strong>
-              </span>
-              <button
-                onClick={() => setPinnedSnapshot(null)}
-                className="text-slate-400 hover:text-white inline-flex items-center gap-1"
-              >
-                <Trash2 className="w-3.5 h-3.5" /> Clear
-              </button>
-            </div>
-          </div>
-        )}
-
         {apiData && (
           <>
             {/* PROVENANCE DISCLOSURE BANNER */}
@@ -618,6 +492,37 @@ export default function AegisDashboard() {
               </div>
             </div>
 
+            {/* SIGNAL INTEGRITY AUDIT STRIP */}
+            {apiData.signal_integrity && (
+              <div className="bg-[#060D1A] border border-[#152338] rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono">
+                <span className="flex items-center gap-2 text-slate-200">
+                  <Radio className="w-3.5 h-3.5 text-cyan-400" />
+                  <span className="text-slate-400">SIGNAL INTEGRITY:</span>
+                  <span
+                    className={
+                      apiData.signal_integrity.overall_status === 'CLEAN SIGNAL'
+                        ? 'text-emerald-300 font-bold'
+                        : 'text-amber-300 font-bold'
+                    }
+                  >
+                    {apiData.signal_integrity.overall_status}
+                  </span>
+                </span>
+                <div className="flex flex-wrap items-center gap-4 text-slate-300">
+                  <span>
+                    Missing/Imputed: <strong>{apiData.signal_integrity.missing_pct}%</strong> (
+                    {apiData.signal_integrity.imputed_count} pts)
+                  </span>
+                  <span>
+                    Flatline: <strong>{apiData.signal_integrity.flatline_count} pts</strong>
+                  </span>
+                  <span>
+                    Noise Ratio: <strong>{apiData.signal_integrity.noise_floor_ratio}x</strong>
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* OVERVIEW SUMMARY CARDS */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="bg-[#060D1A] border border-[#152338] rounded-xl p-4">
@@ -628,7 +533,7 @@ export default function AegisDashboard() {
                   {apiData.data_source?.label}
                 </div>
                 <div className="text-[11px] font-mono text-slate-400 mt-1">
-                  {episodes.length} contiguous anomaly episode(s)
+                  Labels: {overviewSummary.hasLabels ? 'Ground Truth Available' : 'Unlabelled (N/A)'}
                 </div>
               </div>
 
@@ -730,7 +635,7 @@ export default function AegisDashboard() {
                       TELEMETRY SIGNAL & ANOMALY DETECTION
                     </h2>
                     <p className="text-xs text-slate-400">
-                      Observed signal vs. causal rolling baseline (full returned window)
+                      Observed signal vs. causal rolling baseline (amber shading = imputed/dropout gap)
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
@@ -766,13 +671,23 @@ export default function AegisDashboard() {
                           fontSize: '12px',
                         }}
                       />
+                      {imputedRanges.map((rng, i) => (
+                        <ReferenceArea
+                          key={`imp-${i}`}
+                          x1={rng.x1}
+                          x2={rng.x2}
+                          fill="#F59E0B"
+                          fillOpacity={0.14}
+                          strokeOpacity={0}
+                        />
+                      ))}
                       {highlightWindow && (
                         <ReferenceArea
                           x1={highlightWindow.x1}
                           x2={highlightWindow.x2}
-                          fill="#F59E0B"
-                          fillOpacity={0.18}
-                          stroke="#F59E0B"
+                          fill="#EC4899"
+                          fillOpacity={0.14}
+                          stroke="#EC4899"
                           strokeOpacity={0.5}
                         />
                       )}
@@ -793,18 +708,14 @@ export default function AegisDashboard() {
                         dot={false}
                         name="Baseline"
                       />
-                      <Scatter
-                        dataKey="anomalyMarker"
-                        fill="#EC4899"
-                        name="Predicted Anomaly"
-                      />
+                      <Scatter dataKey="anomalyMarker" fill="#EC4899" name="Predicted Anomaly" />
                     </ComposedChart>
                   </ResponsiveContainer>
                 </div>
               </div>
             )}
 
-            {/* LOWER PANELS: RCA + PREDICTIVE HEALTH + EPISODE TRIAGE */}
+            {/* LOWER PANELS: RCA + PREDICTIVE HEALTH + TRIAGE */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               {(activeTab === 'overview' || activeTab === 'rca') && (
                 <div className="bg-[#060D1A] border border-[#152338] rounded-xl p-4 flex flex-col justify-between">
@@ -842,23 +753,6 @@ export default function AegisDashboard() {
                         </div>
                       ))}
                     </div>
-
-                    {apiData.multi_channel?.is_multi_channel &&
-                      apiData.multi_channel?.top_contributors?.length > 0 && (
-                        <div className="mt-2.5 bg-[#081220] border border-[#152338] rounded p-2 text-[10px] font-mono space-y-1">
-                          <div className="text-slate-400 uppercase">Channel Deviation Share</div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {apiData.multi_channel.top_contributors.slice(0, 4).map((ch, idx) => (
-                              <span
-                                key={idx}
-                                className="px-1.5 py-0.5 rounded bg-[#0A1628] border border-[#1E3A5F] text-cyan-300"
-                              >
-                                {ch.channel}: {ch.contribution_pct}% (|Z|={ch.mean_abs_z})
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      )}
                   </div>
                 </div>
               )}
@@ -914,77 +808,110 @@ export default function AegisDashboard() {
                   <div className="flex items-center justify-between mb-3">
                     <div>
                       <h3 className="text-xs font-bold tracking-wider text-white uppercase">
-                        ANOMALY EPISODES
+                        EVIDENCE-FIRST ANOMALY LOG
                       </h3>
                       <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                        Grouped from {apiData.triage_log?.length || 0} log entries
+                        Confirmed: {triageCounts.confirmed} · Dismissed: {triageCounts.dismissed}
                       </div>
                     </div>
                     <Layers className="w-4 h-4 text-cyan-400" />
                   </div>
 
-                  {episodes.length === 0 ? (
+                  {!apiData.triage_log || apiData.triage_log.length === 0 ? (
                     <div className="flex-1 flex items-center justify-center text-xs font-mono text-slate-400 py-8">
                       <CheckCircle2 className="w-4 h-4 text-emerald-400 mr-2" />
-                      No anomalous episodes in test window.
+                      No anomalous intervals flagged in test window.
                     </div>
                   ) : (
                     <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
-                      {[...episodes].reverse().map((ep) => (
-                        <div
-                          key={ep.id}
-                          className={`bg-[#081220] border rounded-lg p-3 text-[11px] font-mono space-y-1.5 ${
-                            ep.status === 'dismissed'
-                              ? 'border-emerald-500/30 opacity-65'
-                              : ep.status === 'confirmed'
-                              ? 'border-rose-500/50'
-                              : 'border-[#152338]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-white font-bold">
-                              T+{ep.startStep} → T+{ep.endStep} ({ep.count} pts)
-                            </span>
-                            <span className="px-2 py-0.5 rounded text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                              Peak {ep.peakScore}
-                            </span>
-                          </div>
-                          <div className="text-slate-400 text-[10px]">
-                            {ep.patterns.join(', ') || 'Deviation'} · {ep.evidence}
-                          </div>
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#152338]">
-                            <button
-                              onClick={() => handleHighlightWindow(ep.peakTimestep, 6)}
-                              className="inline-flex items-center gap-1 text-[10px] text-cyan-400 hover:text-cyan-300"
-                            >
-                              <Crosshair className="w-3 h-3" />
-                              Inspect episode
-                            </button>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                onClick={() => handleSetEpisodeDecision(ep.timesteps, 'confirmed')}
+                      {[...apiData.triage_log].reverse().map((item, idx) => {
+                        const tag = getEpisodeConfidenceTag(
+                          [Number(item.timestep)],
+                          apiData.signal_integrity
+                        );
+                        return (
+                          <div
+                            key={idx}
+                            className={`bg-[#081220] border rounded-lg p-3 text-[11px] font-mono space-y-1.5 ${
+                              triageDecisions[item.timestep] === 'dismissed'
+                                ? 'border-emerald-500/30 opacity-65'
+                                : triageDecisions[item.timestep] === 'confirmed'
+                                ? 'border-rose-500/50'
+                                : 'border-[#152338]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-white font-bold">
+                                Timestep T+{item.timestep}
+                              </span>
+                              <span
                                 className={`px-2 py-0.5 rounded text-[10px] border ${
-                                  ep.status === 'confirmed'
-                                    ? 'bg-rose-500/30 border-rose-400 text-rose-200'
-                                    : 'bg-[#0A1628] border-[#1E3A5F] text-slate-300'
+                                  tag.tone === 'emerald'
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                                    : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
                                 }`}
                               >
-                                Confirm
-                              </button>
+                                {tag.label}
+                              </span>
+                            </div>
+
+                            <div className="text-slate-300 text-[10px]">
+                              {item.Severity} · {item.Anomaly_Pattern} · Score {item.Anomaly_Score}
+                            </div>
+                            <div className="text-slate-400 text-[10px]">
+                              {item.Pattern_Evidence}
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#152338]">
                               <button
-                                onClick={() => handleSetEpisodeDecision(ep.timesteps, 'dismissed')}
-                                className={`px-2 py-0.5 rounded text-[10px] border ${
-                                  ep.status === 'dismissed'
-                                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
-                                    : 'bg-[#0A1628] border-[#1E3A5F] text-slate-400'
-                                }`}
+                                onClick={() => handleHighlightWindow(item.timestep)}
+                                className="inline-flex items-center gap-1 text-[10px] text-cyan-400 hover:text-cyan-300"
                               >
-                                Dismiss
+                                <Crosshair className="w-3 h-3" />
+                                Highlight
                               </button>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  onClick={() =>
+                                    setTriageDecisions((prev) => ({
+                                      ...prev,
+                                      [item.timestep]:
+                                        prev[item.timestep] === 'confirmed'
+                                          ? undefined
+                                          : 'confirmed',
+                                    }))
+                                  }
+                                  className={`px-2 py-0.5 rounded text-[10px] border ${
+                                    triageDecisions[item.timestep] === 'confirmed'
+                                      ? 'bg-rose-500/30 border-rose-400 text-rose-200'
+                                      : 'bg-[#0A1628] border-[#1E3A5F] text-slate-300'
+                                  }`}
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  onClick={() =>
+                                    setTriageDecisions((prev) => ({
+                                      ...prev,
+                                      [item.timestep]:
+                                        prev[item.timestep] === 'dismissed'
+                                          ? undefined
+                                          : 'dismissed',
+                                    }))
+                                  }
+                                  className={`px-2 py-0.5 rounded text-[10px] border ${
+                                    triageDecisions[item.timestep] === 'dismissed'
+                                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                                      : 'bg-[#0A1628] border-[#1E3A5F] text-slate-400'
+                                  }`}
+                                >
+                                  Dismiss
+                                </button>
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
