@@ -247,13 +247,21 @@ export default function AegisDashboard() {
   );
 
   const filteredEvents = useMemo(() => {
-    return eventQueue.filter((ev) => {
-      const disp = eventDispositions[ev.id];
-      if (queueFilter === 'clean') return !ev.confidence.isDegraded;
-      if (queueFilter === 'degraded') return ev.confidence.isDegraded;
-      if (queueFilter === 'unreviewed') return !disp;
-      return true;
-    });
+    const rank = { confirmed: 0, subsystem_review: 1, pending: 2, dismissed: 3 };
+    return eventQueue
+      .filter((ev) => {
+        const disp = eventDispositions[ev.id];
+        if (queueFilter === 'clean') return !ev.confidence.isDegraded;
+        if (queueFilter === 'degraded') return ev.confidence.isDegraded;
+        if (queueFilter === 'unreviewed') return !disp;
+        return true;
+      })
+      .sort((a, b) => {
+        const ra = rank[eventDispositions[a.id] || 'pending'];
+        const rb = rank[eventDispositions[b.id] || 'pending'];
+        if (ra !== rb) return ra - rb;
+        return b.end - a.end;
+      });
   }, [eventQueue, eventDispositions, queueFilter]);
 
   const triageCounts = useMemo(() => {
@@ -275,6 +283,7 @@ export default function AegisDashboard() {
     if (!apiData) {
       return {
         flaggedCount: 0,
+        eventQueuePoints: 0,
         highSeverityCount: 0,
         maxSeverity: 'None',
         healthScore: 100,
@@ -292,9 +301,11 @@ export default function AegisDashboard() {
     const hasLabels =
       apiData.metrics?.precision !== null && apiData.metrics?.precision !== undefined;
     const firstAnomalyStep = flagged.length > 0 ? Number(flagged[0].timestep) : null;
+    const eventQueuePoints = (apiData.triage_log || []).length;
 
     return {
       flaggedCount: flagged.length,
+      eventQueuePoints,
       highSeverityCount: highCount,
       maxSeverity,
       healthScore,
@@ -338,6 +349,11 @@ export default function AegisDashboard() {
       },
       root_cause_hypothesis: apiData?.root_cause || {},
       predictive_health: apiData?.predictive_health || {},
+      counts: {
+        chart_window_flagged_pts: overviewSummary.flaggedCount,
+        triage_log_pts: overviewSummary.eventQueuePoints,
+        grouped_events: eventQueue.length,
+      },
       disposition_summary: triageCounts,
       events: eventQueue.map((ev) => ({
         id: ev.id,
@@ -356,6 +372,7 @@ export default function AegisDashboard() {
   const handleCopyHandoffMarkdown = async () => {
     if (!apiData) return;
     const payload = buildHandoffPayload();
+    const logCount = apiData.triage_log?.length || 0;
     const lines = [
       `# AEGIS Shift Handoff Brief`,
       `- **Generated:** ${payload.generated_at}`,
@@ -364,9 +381,10 @@ export default function AegisDashboard() {
       `- **Signal Integrity:** ${payload.signal_integrity.status} (Missing: ${payload.signal_integrity.missing_pct}%, Flatline: ${payload.signal_integrity.flatline_count} pts, Noise: ${payload.signal_integrity.noise_floor_ratio}x)`,
       `- **Primary RCA Hypothesis:** ${payload.root_cause_hypothesis.primary_suspect || 'N/A'} *(Hypothesis only)*`,
       `- **Predictive Health:** ${payload.predictive_health.battery_level || 'N/A'} | Risk: ${payload.predictive_health.risk_level || 'N/A'} | TTC: ${payload.predictive_health.time_to_critical || 'N/A'}`,
+      `- **Counts:** ${overviewSummary.flaggedCount} pts in 200-step chart · ${logCount} pts in triage log (capped at 25) · ${payload.events.length} grouped events`,
       `- **Queue Disposition:** Confirmed: ${triageCounts.confirmed} | Subsystem Review: ${triageCounts.review} | Dismissed: ${triageCounts.dismissed} | Pending: ${triageCounts.pending}`,
       ``,
-      `## Event Queue (${payload.events.length} events)`,
+      `## Event Queue (${payload.events.length} events from latest ${logCount} log pts)`,
       ...payload.events.map(
         (ev) =>
           `- **${ev.id}** (${ev.window}, ${ev.flagged_points} pts) — ${ev.max_severity} · ${ev.pattern} · Peak ${ev.peak_score} · **${ev.signal_confidence}** · Disposition: \`${ev.disposition.toUpperCase()}\``
@@ -408,6 +426,8 @@ export default function AegisDashboard() {
       ['Noise Floor Ratio', String(si.noise_floor_ratio ?? 1)],
       ['Detector Model', detectorType],
       ['Tail Threshold (%)', String(thresholdPct)],
+      ['Chart Window Flagged Pts', String(overviewSummary.flaggedCount)],
+      ['Triage Log Pts (capped 25)', String(overviewSummary.eventQueuePoints)],
       ['Events Total', String(eventQueue.length)],
       ['Confirmed', String(triageCounts.confirmed)],
       ['Subsystem Review', String(triageCounts.review)],
@@ -710,7 +730,8 @@ export default function AegisDashboard() {
                   {apiData.data_source?.label}
                 </div>
                 <div className="text-[11px] font-mono text-slate-400 mt-1">
-                  {eventQueue.length} deduplicated event(s) · {overviewSummary.flaggedCount} pts
+                  {eventQueue.length} event(s) · {overviewSummary.flaggedCount} pts in 200-step chart ·{' '}
+                  {overviewSummary.eventQueuePoints} in log
                 </div>
               </div>
 
@@ -983,7 +1004,7 @@ export default function AegisDashboard() {
                         ACTIONABLE EVENT QUEUE
                       </h3>
                       <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                        {eventQueue.length} event(s) grouped from {apiData.triage_log?.length || 0} log pts
+                        {eventQueue.length} event(s) · {overviewSummary.eventQueuePoints} log pts (capped at 25)
                       </div>
                     </div>
                     <Layers className="w-4 h-4 text-cyan-400" />
