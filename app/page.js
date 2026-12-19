@@ -724,7 +724,7 @@ export default function AegisDashboard() {
 )}
                 </div>
               </div>
-            
+            )}
 
             {/* OVERVIEW SUMMARY CARDS */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
