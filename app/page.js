@@ -716,9 +716,15 @@ export default function AegisDashboard() {
                   <span>
                     Noise Ratio: <strong>{apiData.signal_integrity.noise_floor_ratio}x</strong>
                   </span>
+                    {apiData.stress_summary && (
+  <span>
+    Overlap: <strong>{apiData.stress_summary.flagged_in_imputed}</strong> imputed ·{' '}
+    <strong>{apiData.stress_summary.flagged_in_flatline}</strong> flatline
+  </span>
+)}
                 </div>
               </div>
-            )}
+            
 
             {/* OVERVIEW SUMMARY CARDS */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -765,6 +771,7 @@ export default function AegisDashboard() {
                 </div>
               </div>
             </div>
+
 
             {/* METRICS ROW */}
             <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
